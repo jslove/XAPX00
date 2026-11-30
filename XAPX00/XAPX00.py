@@ -332,11 +332,19 @@ class TelnetConnection:
         pass
 
     def disconnect(self):
-        """Tear down the telnet connection."""
-        if self._writer is not None:
-            self._writer.close()
-            self._reader = None
-            self._writer = None
+        """Tear down the telnet connection.
+
+        Safe on a connection the peer has already reset: closing a dead writer can
+        raise, and a failure here must not stop the next open() from reconnecting.
+        """
+        writer = self._writer
+        self._reader = None
+        self._writer = None
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception as e:  # noqa: BLE001 - the socket is being discarded anyway
+                _LOGGER.debug("telnet: ignoring error closing a dead connection: %s", e)
 
     def write(self, data: bytes) -> int:
         """Send bytes to the device (decoded to str for telnetlib3)."""
@@ -613,6 +621,19 @@ class XAPX00(object):
                         unitCode, ", ".join(typeCmd), unitCode)
         return None
 
+    def _drop_telnet(self):
+        """Discard a telnet connection that has failed, so the next open() makes a new one.
+
+        TelnetConnection.open() is a no-op while it holds a writer. Before this,
+        a connection the unit had reset was kept after the failure, so every later
+        command and every test_connection() wrote into the same dead socket and
+        failed at once with ECONNRESET - forever, until the integration was
+        reloaded. Seen 2026-11-25 to 11-30: ten days of routing failures while the
+        unit answered a fresh telnet login immediately.
+        """
+        if self.connection_type == "telnet" and self._serialconn is not None:
+            self._serialconn.disconnect()
+
     def XAPCommand(self, command, *args, **kwargs):
         """Call command and return value.
 
@@ -628,12 +649,17 @@ class XAPX00(object):
             xapstr = "%s%s %s %s %s" % (self.unitPrefix(unitCode), unitCode, command,
                                         " ".join(args), EOM)
             _LOGGER.debug("sending command: {}".format(xapstr))
-            self._serialconn.write(xapstr.encode())
             try:
+                self._serialconn.write(xapstr.encode())
                 res = self.readResponse(numElements=rtnCount)
-            except XAPCommError:
+            except (XAPCommError, ConnectionError, EOFError) as e:
+                # ConnectionError: the unit reset the TCP connection - typically
+                # noticed on the next write, long after it happened. Retrying once on
+                # a fresh connection is as safe as the no-response retry, since gain
+                # writes go out absolute (see _relative_target_db).
                 if self.connection_type == 'telnet':
-                    _LOGGER.warning("No response on telnet; reconnecting and retrying %s", command)
+                    _LOGGER.warning("Telnet connection failed (%s); reconnecting and retrying %s",
+                                    e or "no response", command)
                     # The unit may have been reconfigured while we were away.
                     self._maxgain_cache.clear()
                     self._serialconn.reconnect()
@@ -645,8 +671,9 @@ class XAPX00(object):
             return res
         except XAPRespError as e:
             raise
-        except (OSError, TimeoutError, asyncio.TimeoutError) as e:
+        except (OSError, TimeoutError, asyncio.TimeoutError, EOFError) as e:
             self.connectionLive = 0
+            self._drop_telnet()
             raise XAPCommError("Command {} failed: {}".format(command, e)) from e
         finally:
             if self._serialconn is not None:
@@ -687,9 +714,10 @@ class XAPX00(object):
                 if self.UID is None:
                     self.UID = resp
                 return True #isinstance(uid, str)
-        except (XAPCommError, OSError, TimeoutError, asyncio.TimeoutError) as e:
+        except (XAPCommError, OSError, TimeoutError, asyncio.TimeoutError, EOFError) as e:
             _LOGGER.debug('Exception in test_connection: %s\n setting conectionLive=False' % e)
             self.connectionLive = 0
+            self._drop_telnet()
             return False
         finally:
             if self._serialconn is not None:
